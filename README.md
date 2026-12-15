@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/app-icon.png" alt="NKG Video Player · VP" width="160" /></p>
+![Video 概念图：桌面播放器，分屏对照视频，独立播放，逐帧查看](docs/assets/concept.webp)
 
 # NKG Video
 
