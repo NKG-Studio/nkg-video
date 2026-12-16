@@ -13,10 +13,37 @@ use std::{
     time::Duration,
 };
 
-const BG: Color32 = Color32::from_rgb(12, 12, 14);
-const PANEL: Color32 = Color32::from_rgb(31, 31, 31);
-const MUTED: Color32 = Color32::from_rgb(145, 150, 158);
-const ACCENT: Color32 = Color32::from_rgb(0, 122, 204);
+mod frost;
+mod theme;
+use theme::{glass, primary, ACCENT, BG, MUTED, PAPER, RADIUS, RIM};
+
+const TOOL: f32 = 28.0;
+const TRANSPORT: f32 = 72.0;
+const RECORD_WIDTH: f32 = 68.0;
+
+fn open_prompt(ui: &mut egui::Ui, rect: egui::Rect, error: &str) -> bool {
+    let width = rect.width().min(256.0);
+    let card = egui::Rect::from_center_size(rect.center(), Vec2::new(width, 106.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+        glass().inner_margin(7).show(ui, |ui| {
+            ui.set_width((width - 16.0).max(0.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(5.0);
+                if error.is_empty() {
+                    ui.label(RichText::new("将视频拖到这里").size(15.0).color(PAPER));
+                } else {
+                    ui.colored_label(Color32::LIGHT_RED, "无法播放此视频").on_hover_text(error);
+                }
+                ui.add_space(2.0);
+                let label = if error.is_empty() { "打开视频" } else { "打开其他视频" };
+                let open = ui.add_sized([112.0, TOOL], primary(label)).clicked();
+                ui.label(RichText::new("Ctrl + O  ·  支持多文件分屏").size(12.0).color(MUTED));
+                ui.add_space(4.0);
+                open
+            }).inner
+        }).inner
+    }).inner
+}
 
 struct Loaded {
     media: Media,
@@ -607,15 +634,18 @@ impl Player {
             Err(e) => self.browser_error = e.to_string(),
         }
     }
-    fn titlebar(ctx: &egui::Context, record_button: impl FnOnce(&mut egui::Ui)) {
+    fn titlebar(ctx: &egui::Context, record_button: impl FnOnce(&mut egui::Ui)) -> bool {
+        let mut browse = false;
         egui::TopBottomPanel::top("title")
-            .exact_height(30.0)
-            .frame(egui::Frame::new().fill(BG))
-            .show(ctx, |ui| {
+            .exact_height(48.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(6))
+            .show(ctx, |ui| glass().inner_margin(3).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let actions = 2.0 * RECORD_WIDTH + 3.0 * TOOL + 5.0 * ui.spacing().item_spacing.x;
                     let (drag_rect, drag) = ui.allocate_exact_size(
-                        Vec2::new((ui.available_width() - 188.0).max(0.0), 30.0),
+                        Vec2::new((ui.available_width() - actions).max(0.0), TOOL),
                         egui::Sense::click_and_drag(),
                     );
                     let logo_id = egui::Id::new("app_logo");
@@ -632,6 +662,13 @@ impl Player {
                     ui.painter().image(logo.id(), egui::Rect::from_center_size(
                         egui::pos2(drag_rect.left() + 17.0, drag_rect.center().y), Vec2::splat(26.0)),
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    ui.painter().text(
+                        drag_rect.left_center() + Vec2::new(37.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "NKG Video",
+                        egui::FontId::proportional(15.0),
+                        PAPER,
+                    );
                     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                     if drag.drag_started() {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -639,6 +676,8 @@ impl Player {
                     if drag.double_clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
+                    browse = ui.add_sized([RECORD_WIDTH, TOOL], egui::Button::new("打开视频"))
+                        .on_hover_text("打开视频 · Ctrl+O").clicked();
                     record_button(ui);
                     if icon(ui, "minimize", "最小化").clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -650,20 +689,19 @@ impl Player {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 });
-            });
+            }));
+        browse
     }
     fn controls(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let ctx = &ui.ctx().clone();
         egui::TopBottomPanel::bottom(egui::Id::new(("transport", self.id)))
-            .exact_height(72.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
-            )
-            .show_inside(ui, |ui| {
+            .exact_height(TRANSPORT)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(5))
+            .show_inside(ui, |ui| glass().show(ui, |ui| {
                 let compact = ui.available_width() < 330.0;
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().interact_size.y = 18.0;
                 let duration = self.media.as_ref().map_or(0.0, |m| m.duration);
                 let mut position = if self.seeking {
                     self.seek_value
@@ -673,11 +711,11 @@ impl Player {
                 ui.spacing_mut().slider_width = ui.available_width();
                 let response = ui
                     .push_id("timeline", |ui| {
-                        ui.add_enabled(
-                            duration > 0.0 && self.media.is_some(),
-                            egui::Slider::new(&mut position, 0.0..=duration.max(0.001))
-                                .show_value(false),
-                        )
+                        if duration <= 0.0 || self.media.is_none() {
+                            ui.disable();
+                        }
+                        theme::slider(ui, egui::Slider::new(&mut position, 0.0..=duration.max(0.001))
+                            .show_value(false))
                     })
                     .inner;
                 // Keep the preview value during a drag; seeking is committed on release.
@@ -715,16 +753,16 @@ impl Player {
                             }
                         },
                     );
-                    let right_width = if compact { 77.0 } else { 146.0 };
+                    let right_width = if compact { 61.0 } else { 130.0 };
                     let status_width = (ui.available_width() - right_width - 5.0).max(1.0);
-                    ui.allocate_ui_with_layout(Vec2::new(status_width, 30.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(status_width, TOOL), egui::Layout::top_down(egui::Align::Min), |ui| {
                         egui::ScrollArea::horizontal()
                             .id_salt(("status", self.id))
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .min_scrolled_width(0.0)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::splat(5.0);
-                                    status_badge(ui, Color32::from_rgb(80, 170, 240), "clock", "视频时间",
+                                    status_badge(ui, ACCENT, "clock", "视频时间",
                                         if compact { time(self.timeline_position()) } else { format!("{} / {}", time(self.timeline_position()), time(duration)) })
                                         .on_hover_text(format!("播放时间 / 总时长：{} / {}", time(self.timeline_position()), time(duration)));
                                     if let Some(m) = &self.media {
@@ -749,7 +787,7 @@ impl Player {
                         }
                         if !compact {
                             ui.spacing_mut().slider_width = 64.0;
-                            ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
+                            theme::slider(ui, egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false))
                                 .on_hover_text("音量");
                         }
                         if icon(
@@ -766,11 +804,11 @@ impl Player {
                 if let Some(sink) = &self.sink {
                     sink.set_volume(if self.muted { 0.0 } else { self.volume });
                 }
-            }).response
+            })).response
     }
     fn context_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.set_min_width(200.0);
-        if ui.button("打开视频…                 Ctrl+O").clicked() {
+        if ui.add(egui::Button::new("打开视频…").shortcut_text("Ctrl+O")).clicked() {
             self.browse();
             ui.close_menu();
         }
@@ -800,11 +838,11 @@ impl Player {
                     self.seek(0.0, true, ctx);
                     ui.close_menu();
                 }
-                if ui.button("下一帧                         →").clicked() {
+                if ui.add(egui::Button::new("下一帧").shortcut_text("→")).clicked() {
                     self.next_frame();
                     ui.close_menu();
                 }
-                if ui.button("上一帧                         ←").clicked() {
+                if ui.add(egui::Button::new("上一帧").shortcut_text("←")).clicked() {
                     self.previous_frame(ctx);
                     ui.close_menu();
                 }
@@ -814,7 +852,7 @@ impl Player {
         if let Some(display) = &mut self.gpu_display {
             let before = display.exposure;
             ui.menu_button("曝光调整", |ui| {
-                ui.add(egui::Slider::new(&mut display.exposure, -2.0..=2.0).text("曝光 EV"));
+                theme::slider(ui, egui::Slider::new(&mut display.exposure, -2.0..=2.0).text("曝光 EV"));
                 if ui.button("重置").clicked() {
                     display.exposure = 0.0;
                 }
@@ -828,11 +866,11 @@ impl Player {
             }
         }
         if ui
-            .button(if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-                "退出全屏                    F11"
+            .add(egui::Button::new(if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                "退出全屏"
             } else {
-                "全屏                            F11"
-            })
+                "全屏"
+            }).shortcut_text("F11"))
             .clicked()
         {
             toggle_fullscreen(ctx);
@@ -863,15 +901,16 @@ impl Player {
                     .auto_shrink([false, false])
                     .max_height((ctx.screen_rect().height() - 180.0).max(100.0))
                     .show(ui, |ui| {
-                        let value_width = (ui.available_width() - 134.0).max(80.0);
+                        let value_width = (ui.available_width() - 134.0 - ui.spacing().scroll.bar_width - 2.0).max(80.0);
                         egui::Grid::new("media_details")
                             .num_columns(2)
-                            .spacing([24.0, 9.0])
+                            .spacing([24.0, 5.0])
+                            .striped(true)
                             .show(ui, |ui| {
                                 let mut row = |label: &str, value: String| {
                                     ui.add_sized(
                                         [110.0, 18.0],
-                                        egui::Label::new(RichText::new(label).color(MUTED))
+                                        egui::Label::new(RichText::new(label).color(Color32::from_rgb(202, 206, 217)))
                                             .wrap()
                                             .halign(egui::Align::Min),
                                     );
@@ -923,7 +962,7 @@ impl Player {
                             });
                         if !self.warning.is_empty() {
                             ui.separator();
-                            ui.label(&self.warning);
+                            ui.colored_label(ui.visuals().warn_fg_color, &self.warning);
                         }
                         if !self.error.is_empty() {
                             ui.separator();
@@ -932,7 +971,7 @@ impl Player {
                     });
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close |= ui.button("关闭").clicked();
+                    close |= ui.add_sized([68.0, TOOL], primary("关闭")).clicked();
                 });
             });
         if close || response.should_close() {
@@ -961,14 +1000,14 @@ impl Player {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("↑").clicked() {
+                    if ui.add_sized([TOOL, TOOL], egui::Button::new("↑")).on_hover_text("上级目录").clicked() {
                         directory = self.directory.parent().map(|p| p.to_path_buf());
                     }
                     let response = ui.add_sized(
-                        [ui.available_width() - 60.0, 28.0],
+                        [ui.available_width() - 60.0, TOOL],
                         egui::TextEdit::singleline(&mut self.location),
                     );
-                    if ui.button("Go").clicked()
+                    if ui.add_sized([55.0, TOOL], primary("前往")).clicked()
                         || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         let path = PathBuf::from(&self.location);
@@ -979,24 +1018,29 @@ impl Player {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for drive in 'C'..='Z' {
                         let path = PathBuf::from(format!("{drive}:/"));
-                        if path.is_dir() && ui.small_button(format!("{drive}:")).clicked() {
-                            directory = Some(path);
+                        if path.is_dir() {
+                            let label = format!("{drive}:");
+                            if ui.selectable_label(self.location.starts_with(&label), label).clicked() {
+                                directory = Some(path);
+                            }
                         }
                     }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .max_height(340.0)
                     .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - ui.spacing().scroll.bar_width - 2.0).max(0.0));
                         for (path, dir) in &self.entries {
                             let name = path.file_name().unwrap_or_default().to_string_lossy();
                             if ui
                                 .selectable_label(
                                     false,
-                                    format!("{}   {name}", if *dir { "▸" } else { "▷" }),
+                                    if *dir { format!("{name}/") } else { name.into_owned() },
                                 )
                                 .clicked()
                             {
@@ -1032,14 +1076,14 @@ impl Player {
 
 fn status_badge(ui: &mut egui::Ui, color: Color32, kind: &str, label: &str, text: String) -> egui::Response {
     let galley = ui.fonts(|fonts| {
-        fonts.layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), color)
+        fonts.layout_no_wrap(text, egui::FontId::proportional(12.0), PAPER)
     });
-    // Use the same 30-point slot as transport buttons; paint everything about its center.
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x + 35.0, 30.0), egui::Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label} {text}")));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(galley.size().x + 35.0, TOOL), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{label} {}", galley.text())));
     let painter = ui.painter();
-    painter.rect_stroke(rect.shrink2(Vec2::new(0.0, 3.0)), 3.0, Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
-    painter.galley(egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    painter.rect(rect.shrink2(Vec2::new(0.0, 2.0)), RADIUS, Color32::from_black_alpha(54),
+        Stroke::new(1.0_f32, RIM), egui::StrokeKind::Inside);
+    painter.galley(egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, PAPER);
     // Lucide 0.468.0 SVG geometry, rendered natively at 16 x 16 (assets/lucide).
     let origin = egui::pos2(rect.left() + 7.0, rect.center().y - 8.0);
     let point = |x: f32, y: f32| origin + Vec2::new(x, y) * (16.0 / 24.0);
@@ -1077,29 +1121,31 @@ fn status_badge(ui: &mut egui::Ui, color: Color32, kind: &str, label: &str, text
 }
 
 fn icon(ui: &mut egui::Ui, kind: &str, label: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(36.0, 30.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TOOL), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     let p = ui.painter();
-    if response.hovered() {
-        p.rect_filled(
-            rect,
-            3.0,
-            if kind == "close" {
-                Color32::from_rgb(175, 45, 50)
-            } else {
-                Color32::from_gray(35)
-            },
-        );
-    }
-    let color = if !ui.is_enabled() {
-        Color32::from_gray(60)
-    } else if response.hovered() {
+    let primary = matches!(kind, "play" | "pause");
+    let highlighted = response.hovered() || response.is_pointer_button_down_on();
+    let color = if primary {
+        p.rect_filled(rect, RADIUS, if highlighted { Color32::from_rgb(255, 174, 129) } else { ACCENT });
+        BG
+    } else if highlighted {
+        p.rect_filled(rect, RADIUS, if kind == "close" {
+            Color32::from_rgb(175, 45, 50)
+        } else {
+            theme::white(32)
+        });
         Color32::WHITE
+    } else if kind == "muted" {
+        ACCENT
     } else {
-        Color32::from_gray(185)
+        PAPER
     };
+    if response.has_focus() {
+        p.rect_stroke(rect.expand(1.0), RADIUS, Stroke::new(1.0_f32, PAPER), egui::StrokeKind::Outside);
+    }
     let stroke = Stroke::new(1.5_f32, color);
     let c = rect.center();
     let point = |x, y| c + Vec2::new(x, y);
@@ -1224,6 +1270,7 @@ pub struct App {
     next_id: u64,
     close_requests: Vec<u64>,
     render_state: Option<eframe::egui_wgpu::RenderState>,
+    frost: frost::Frost,
     // Keep the shared output stream alive until all player sinks have been dropped.
     output: Option<(OutputStream, OutputStreamHandle)>,
     recent: Vec<PathBuf>,
@@ -1233,34 +1280,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = PANEL;
-        style.visuals.window_fill = PANEL;
-        style.visuals.window_corner_radius = 0.into();
-        style.visuals.selection.bg_fill = ACCENT;
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 48);
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(45, 45, 48);
-        style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(62, 62, 66);
-        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 62, 66);
-        style.visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_gray(48));
-        for v in [
-            &mut style.visuals.widgets.noninteractive,
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-            &mut style.visuals.widgets.open,
-        ] {
-            v.corner_radius = 0.into();
-        }
-        style.spacing.button_padding = Vec2::new(12.0, 7.0);
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.slider_rail_height = 3.0;
-        style.visuals.slider_trailing_fill = true;
-        cc.egui_ctx.set_style(style);
+        theme::install(&cc.egui_ctx);
         // Use one font for Chinese and digits so their baselines and metrics agree.
         // Load the installed font without redistributing it.
         if let Ok(bytes) = fs::read("C:/Windows/Fonts/msyh.ttc") {
@@ -1288,6 +1308,7 @@ impl App {
             next_id: 1,
             close_requests: Vec::new(),
             render_state: state,
+            frost: frost::Frost::default(),
             output,
             recent: Vec::new(),
             records: records.ok(),
@@ -1309,7 +1330,8 @@ impl App {
         });
         let label = if recorded { "已记录" } else { "记录" };
         let response = ui.add_enabled_ui(name.is_some() && self.records.is_some(), |ui| {
-            ui.add_sized([80.0, 30.0], egui::Button::new(label).selected(recorded))
+            let button = if recorded { primary(label).selected(true) } else { egui::Button::new(label) };
+            ui.add_sized([RECORD_WIDTH, TOOL], button)
         }).inner;
         let hint = self.records.as_ref().map_or_else(
             || "记录文件读取失败，请检查权限后重启播放器".to_owned(),
@@ -1462,42 +1484,17 @@ impl Player {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
-        } else {
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(
-                    rect.center(),
-                    Vec2::new(320.0, 80.0),
-                )),
-                |ui| {
-                    ui.vertical_centered(|ui| {
-                        if self.pending.is_some() {
-                            ui.spinner();
-                        } else if !self.error.is_empty() {
-                            ui.label(RichText::new("无法播放此视频").color(Color32::LIGHT_RED))
-                                .on_hover_text(&self.error);
-                            if ui.button("打开其他视频").clicked() {
-                                self.browse();
-                            }
-                        } else {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("打开视频").size(16.0))
-                                        .frame(false),
-                                )
-                                .clicked()
-                            {
-                                self.browse();
-                            }
-                            ui.label(RichText::new("或将文件拖到这里").size(12.0).color(MUTED));
-                        }
-                    });
-                },
-            );
+        } else if self.pending.is_some() {
+            ui.put(egui::Rect::from_center_size(rect.center(), Vec2::splat(24.0)), egui::Spinner::new().color(ACCENT));
+        } else if open_prompt(ui, rect, &self.error) {
+            self.browse();
         }
         if texture_id.is_some() && !self.error.is_empty() {
+            let alert = egui::Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 24.0), Vec2::new(190.0, TOOL));
+            ui.painter().rect(alert, RADIUS, Color32::from_black_alpha(206), Stroke::new(1.0_f32, RIM), egui::StrokeKind::Inside);
             ui.painter().text(
-                rect.center_top() + Vec2::new(0.0, 20.0),
-                egui::Align2::CENTER_TOP,
+                alert.center(),
+                egui::Align2::CENTER_CENTER,
                 "播放已停止 · 右键查看详情",
                 egui::FontId::proportional(13.0),
                 Color32::LIGHT_RED,
@@ -1535,7 +1532,6 @@ impl egui_dock::TabViewer for Viewer<'_> {
     }
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Player) {
         let selected = *self.active == tab.id;
-        let pane_rect = ui.max_rect();
         let controls = tab.controls(ui);
         if controls.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) {
             *self.active = tab.id;
@@ -1545,10 +1541,11 @@ impl egui_dock::TabViewer for Viewer<'_> {
             *self.active = tab.id;
         }
         if *self.active == tab.id {
+            // Indicate focus on the transport, never over the picture.
             ui.painter().rect_stroke(
-                pane_rect,
-                0.0,
-                Stroke::new(1.0_f32, ACCENT),
+                controls.rect.shrink(5.0),
+                RADIUS,
+                Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -1606,6 +1603,9 @@ impl eframe::App for App {
             });
         }
         self.update_ui(ctx);
+        if let Some(rs) = &self.render_state {
+            self.frost.composite(ctx, rs);
+        }
     }
 }
 
@@ -1677,10 +1677,15 @@ impl App {
             modal || ctx.memory(|m| m.any_popup_open()));
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!fullscreen || show_controls));
         if !fullscreen {
-            Player::titlebar(ctx, |ui| self.record_button(ui));
+            theme::background(ctx);
+            browse |= Player::titlebar(ctx, |ui| self.record_button(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(if fullscreen { Color32::BLACK } else { BG }).inner_margin(0))
+            .frame(if fullscreen {
+                egui::Frame::new().fill(Color32::BLACK)
+            } else {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 0))
+            })
             .show(ctx, |ui| {
                 if fullscreen && self.active_player().is_some() {
                     let screen = ui.max_rect();
@@ -1690,24 +1695,24 @@ impl App {
                     if show_controls {
                         egui::Area::new(egui::Id::new(("fullscreen_controls", player.id)))
                             .order(egui::Order::Foreground)
-                            .fixed_pos(egui::pos2(screen.left(), screen.bottom() - 72.0))
+                            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -4.0])
+                            .fade_in(false)
                             .show(ctx, |ui| {
-                                ui.set_width(screen.width());
-                                ui.set_height(72.0);
+                                ui.set_width((screen.width() - 8.0).min(960.0));
+                                ui.set_height(TRANSPORT);
                                 player.controls(ui);
                             });
                     } else {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }
                 } else if self.dock.iter_all_tabs().next().is_none() {
-                    ui.centered_and_justified(|ui| {
-                        browse |= ui.button("打开视频或拖入多个文件").clicked();
-                    });
+                    browse |= open_prompt(ui, ui.max_rect(), "");
                 } else {
+                    let dock_style = theme::dock(ui);
                     egui_dock::DockArea::new(&mut self.dock)
                         .show_leaf_close_all_buttons(false)
                         .show_leaf_collapse_buttons(false)
-                        .style(egui_dock::Style::from_egui(ui.style()))
+                        .style(dock_style)
                         .show_inside(
                             ui,
                             &mut Viewer {
@@ -1724,7 +1729,8 @@ impl App {
             egui::Area::new(egui::Id::new("fullscreen_record"))
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
-                .show(ctx, |ui| self.record_button(ui));
+                .fade_in(false)
+                .show(ctx, |ui| glass().inner_margin(4).show(ui, |ui| self.record_button(ui)));
         }
         if !self.record_error.is_empty() {
             let mut close = false;
@@ -1732,7 +1738,7 @@ impl App {
                 ui.set_max_width(520.0);
                 ui.heading("记录失败");
                 ui.label(&self.record_error);
-                close = ui.button("关闭").clicked();
+                close = ui.add_sized([68.0, TOOL], primary("关闭")).clicked();
             });
             if close || response.should_close() {
                 self.record_error.clear();
@@ -1945,6 +1951,7 @@ mod playback_tests {
             next_id: 1,
             close_requests: Vec::new(),
             render_state: None,
+            frost: frost::Frost::default(),
             output: None,
             recent: Vec::new(),
             records: None,
