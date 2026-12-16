@@ -140,6 +140,21 @@ struct VideoPass {
 }
 impl VideoPass {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::with_shader(
+            device,
+            width,
+            height,
+            include_str!("alpha.wgsl"),
+            bytemuck::bytes_of(&1.0f32),
+        )
+    }
+    fn with_shader(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        shader: &str,
+        parameters: &[u8],
+    ) -> Self {
         let descriptor = wgpu::TextureDescriptor {
             label: Some("Processed video"),
             size: wgpu::Extent3d {
@@ -159,8 +174,8 @@ impl VideoPass {
         let output = device.create_texture(&descriptor);
         let view = output.create_view(&Default::default());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Video exposure and alpha"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("alpha.wgsl").into()),
+            label: Some("Video processing shader"),
+            source: wgpu::ShaderSource::Wgsl(shader.into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Video processing"),
@@ -189,8 +204,8 @@ impl VideoPass {
         });
         use wgpu::util::DeviceExt;
         let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Video exposure multiplier"),
-            contents: bytemuck::bytes_of(&1.0f32),
+            label: Some("Video processing parameters"),
+            contents: parameters,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
@@ -230,6 +245,9 @@ impl VideoPass {
             queue.write_buffer(&self.parameters, 0, bytemuck::bytes_of(&exposure.exp2()));
             self.exposure.set(exposure);
         }
+        self.draw(device, queue, bind);
+    }
+    fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, bind: &wgpu::BindGroup) {
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -296,6 +314,9 @@ pub struct Display {
     software: Option<SoftwareUpload>,
     exposure_pass: Option<VideoPass>,
     pub exposure: f32,
+    pub region: Option<crate::region::Region>,
+    region_pass: Option<VideoPass>,
+    region_parameters: Option<[f32; 12]>,
 }
 impl Display {
     pub fn new(state: RenderState) -> Self {
@@ -305,6 +326,9 @@ impl Display {
             software: None,
             exposure_pass: None,
             exposure: 0.0,
+            region: None,
+            region_pass: None,
+            region_parameters: None,
         }
     }
     pub fn show_rgba(&mut self, rgba: &[u8], width: usize, height: usize) -> Result<(), String> {
@@ -330,7 +354,8 @@ impl Display {
         }
         let upload = self.software.as_ref().unwrap();
         upload.upload(&self.state.device, &self.state.queue, rgba, self.exposure);
-        let view = upload.pass.output.create_view(&Default::default());
+        let texture = upload.pass.output.clone();
+        let view = self.region_view(&texture, width, height)?;
         self.show_view(&view);
         Ok(())
     }
@@ -341,7 +366,7 @@ impl Display {
             width as u32,
             height as u32,
         )?;
-        let view = if self.effects_enabled() {
+        let texture = if self.exposure != 0.0 {
             if self
                 .exposure_pass
                 .as_ref()
@@ -356,15 +381,61 @@ impl Display {
             let pass = self.exposure_pass.as_ref().unwrap();
             let bind = pass.bind(&self.state.device, texture);
             pass.render(&self.state.device, &self.state.queue, &bind, self.exposure);
-            pass.output.create_view(&Default::default())
+            pass.output.clone()
         } else {
-            texture.create_view(&Default::default())
+            texture.clone()
         };
+        let view = self.region_view(&texture, width, height)?;
         self.show_view(&view);
         Ok(())
     }
     pub fn effects_enabled(&self) -> bool {
-        self.exposure != 0.0
+        self.exposure != 0.0 || self.region.is_some()
+    }
+    fn region_view(
+        &mut self,
+        input: &wgpu::Texture,
+        width: usize,
+        height: usize,
+    ) -> Result<wgpu::TextureView, String> {
+        let Some(region) = self.region else {
+            self.region_pass = None;
+            self.region_parameters = None;
+            return Ok(input.create_view(&Default::default()));
+        };
+        let size = region.output_size(
+            width,
+            height,
+            self.state.device.limits().max_texture_dimension_2d,
+        )?;
+        let parameters = region.parameters(size);
+        if self
+            .region_pass
+            .as_ref()
+            .is_none_or(|p| p.output.width() != size[0] || p.output.height() != size[1])
+        {
+            self.region_pass = Some(VideoPass::with_shader(
+                &self.state.device,
+                size[0],
+                size[1],
+                include_str!("region.wgsl"),
+                bytemuck::cast_slice(&parameters),
+            ));
+            self.region_parameters = Some(parameters);
+        }
+        let pass = self.region_pass.as_ref().unwrap();
+        if self.region_parameters != Some(parameters) {
+            self.state
+                .queue
+                .write_buffer(&pass.parameters, 0, bytemuck::cast_slice(&parameters));
+            self.region_parameters = Some(parameters);
+        }
+        pass.draw(
+            &self.state.device,
+            &self.state.queue,
+            &pass.bind(&self.state.device, input),
+        );
+        Ok(pass.output.create_view(&Default::default()))
     }
     fn show_view(&mut self, view: &wgpu::TextureView) {
         let mut renderer = self.state.renderer.write();
@@ -389,6 +460,8 @@ impl Display {
         }
         self.software = None;
         self.exposure_pass = None;
+        self.region_pass = None;
+        self.region_parameters = None;
     }
 }
 impl Drop for Display {
@@ -440,6 +513,158 @@ mod tests {
         buffer.unmap();
         pixels
     }
+    #[test]
+    #[ignore = "requires Direct3D 12"]
+    fn region_resampling_pixels_reuse_and_reset() {
+        use crate::region::Region;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+                .unwrap();
+        let renderer = eframe::egui_wgpu::Renderer::new(
+            &device,
+            wgpu::TextureFormat::Bgra8Unorm,
+            None,
+            1,
+            false,
+        );
+        let mut display = Display::new(RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            device: device.clone(),
+            queue: queue.clone(),
+            target_format: wgpu::TextureFormat::Bgra8Unorm,
+            renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+        });
+        let pixels: Vec<u8> = (0..8)
+            .flat_map(|y| {
+                (0..8).flat_map(move |x| [x * 30, y * 30, 180, if x < 4 { 0 } else { 192 }])
+            })
+            .collect();
+        display.show_rgba(&pixels, 8, 8).unwrap();
+        let original = read_rgba(
+            &device,
+            &queue,
+            &display.software.as_ref().unwrap().pass.output,
+        );
+        let id = display.id;
+        let crop = Region {
+            corners: [[2.0, 1.0], [6.0, 1.0], [2.0, 7.0], [6.0, 7.0]],
+            scale: 1.0,
+        };
+        let skew = Region {
+            corners: [[1.0, 0.0], [7.0, 1.0], [0.0, 7.0], [8.0, 8.0]],
+            scale: 1.0,
+        };
+        let decode = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let encode = |v: f32| {
+            let v = if v <= 0.0031308 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+            (v * 255.0).round() as u8
+        };
+        for region in [
+            crop,
+            Region { scale: 0.5, ..crop },
+            Region { scale: 2.0, ..crop },
+            skew,
+        ] {
+            display.region = Some(region);
+            display.show_rgba(&pixels, 8, 8).unwrap();
+            let output = display.region_pass.as_ref().unwrap().output.clone();
+            let size = region.output_size(8, 8, 8192).unwrap();
+            assert_eq!([output.width(), output.height()], size);
+            let actual = read_rgba(&device, &queue, &output);
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    let u = (x as f32 + 0.5) / size[0] as f32;
+                    let v = (y as f32 + 0.5) / size[1] as f32;
+                    let [tl, tr, bl, br] = region.corners;
+                    let p: [f32; 2] = std::array::from_fn(|i| {
+                        (tl[i] * (1.0 - u) + tr[i] * u) * (1.0 - v)
+                            + (bl[i] * (1.0 - u) + br[i] * u) * v
+                            - 0.5
+                    });
+                    let base = [p[0].floor() as i32, p[1].floor() as i32];
+                    let weight = [p[0] - p[0].floor(), p[1] - p[1].floor()];
+                    for c in 0..4 {
+                        let mut expected = 0.0;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let index = (((base[1] + dy).clamp(0, 7) * 8
+                                    + (base[0] + dx).clamp(0, 7))
+                                    * 4) as usize
+                                    + c;
+                                let sample = if c == 3 {
+                                    original[index] as f32 / 255.0
+                                } else {
+                                    decode(original[index])
+                                };
+                                expected += sample
+                                    * if dx == 0 { 1.0 - weight[0] } else { weight[0] }
+                                    * if dy == 0 { 1.0 - weight[1] } else { weight[1] };
+                            }
+                        }
+                        let expected = if c == 3 {
+                            (expected * 255.0).round() as u8
+                        } else {
+                            encode(expected)
+                        };
+                        let actual = actual[((y * size[0] + x) * 4) as usize + c];
+                        assert!(
+                            actual.abs_diff(expected) <= 2,
+                            "{region:?} ({x},{y}) channel {c}: {actual} != {expected}"
+                        );
+                    }
+                }
+            }
+            display.show_rgba(&pixels, 8, 8).unwrap();
+            assert_eq!(display.region_pass.as_ref().unwrap().output, output);
+            assert_eq!(display.id, id);
+        }
+        // Same output size but different coordinates must update the uniform.
+        display.region = Some(crop);
+        display.show_rgba(&pixels, 8, 8).unwrap();
+        let output = display.region_pass.as_ref().unwrap().output.clone();
+        let before = read_rgba(&device, &queue, &output);
+        let mut moved = crop;
+        for p in &mut moved.corners {
+            p[0] += 1.0;
+        }
+        display.region = Some(moved);
+        display.exposure = 0.5;
+        display.show_rgba(&pixels, 8, 8).unwrap();
+        assert_eq!(display.region_pass.as_ref().unwrap().output, output);
+        assert_ne!(read_rgba(&device, &queue, &output), before);
+        display.region = None;
+        display.exposure = 0.0;
+        display.show_rgba(&pixels, 8, 8).unwrap();
+        assert!(display.region_pass.is_none());
+        assert_eq!(
+            read_rgba(
+                &device,
+                &queue,
+                &display.software.as_ref().unwrap().pass.output
+            ),
+            original
+        );
+        assert_eq!(display.id, id);
+        assert!(!display.effects_enabled());
+    }
+
     #[test]
     #[ignore = "GPU alpha validation and software playback; NKG_BENCH_VIDEO, NKG_BENCH_CPU_ALPHA"]
     fn software_upload_and_render() {

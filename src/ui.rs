@@ -170,6 +170,7 @@ struct Player {
     seek_pending: bool,
     browser: bool,
     information: bool,
+    region_draft: Option<crate::region::Region>,
     directory: PathBuf,
     location: String,
     entries: Vec<(PathBuf, bool)>,
@@ -222,6 +223,7 @@ impl Player {
             seek_pending: false,
             browser: false,
             information: false,
+            region_draft: None,
             location: display_path(&directory),
             directory,
             entries: vec![],
@@ -259,8 +261,10 @@ impl Player {
         self.dropped = 0;
         self.raw = None;
         self.texture = None;
+        self.region_draft = None;
         if let Some(display) = &mut self.gpu_display {
             display.clear();
+            display.region = None;
         }
         self.media = None;
         self.hardware = None;
@@ -849,6 +853,22 @@ impl Player {
             },
         );
         ui.checkbox(&mut self.checker, "透明棋盘格背景");
+        if ui
+            .add_enabled(
+                self.media.is_some() && self.gpu_display.is_some(),
+                egui::Button::new("播放区域与分辨率…"),
+            )
+            .clicked()
+        {
+            let media = self.media.as_ref().unwrap();
+            self.region_draft = Some(
+                self.gpu_display
+                    .as_ref()
+                    .and_then(|d| d.region)
+                    .unwrap_or_else(|| crate::region::Region::full(media.width, media.height)),
+            );
+            ui.close_menu();
+        }
         if let Some(display) = &mut self.gpu_display {
             let before = display.exposure;
             ui.menu_button("曝光调整", |ui| {
@@ -880,6 +900,92 @@ impl Player {
         if ui.button("视频信息…").clicked() {
             self.information = true;
             ui.close_menu();
+        }
+    }
+    fn region_ui(&mut self, ctx: &egui::Context) {
+        let (Some(mut region), Some(media), Some(display)) =
+            (self.region_draft, &self.media, &self.gpu_display)
+        else {
+            return;
+        };
+        let full = crate::region::Region::full(media.width, media.height);
+        let mut apply = false;
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::new(("video_region", self.id))).show(ctx, |ui| {
+            ui.set_width(420.0_f32.min(ctx.screen_rect().width() - 48.0));
+            ui.heading("播放区域与分辨率");
+            ui.label(format!("源视频：{} × {} 纹素", media.width, media.height));
+            ui.label("左上为原点，X 向右、Y 向下；坐标表示纹素边界。");
+            ui.label("四角映射到矩形画面；非矩形区域会被拉伸。");
+            ui.separator();
+            egui::Grid::new(("region_coordinates", self.id)).show(ui, |ui| {
+                ui.label("角点");
+                ui.label("X");
+                ui.label("Y");
+                ui.end_row();
+                for (label, point) in ["左上角", "右上角", "左下角", "右下角"]
+                    .into_iter()
+                    .zip(&mut region.corners)
+                {
+                    ui.label(label);
+                    ui.add(
+                        egui::DragValue::new(&mut point[0])
+                            .speed(1.0)
+                            .range(0.0..=media.width as f32),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut point[1])
+                            .speed(1.0)
+                            .range(0.0..=media.height as f32),
+                    );
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("分辨率缩放");
+                ui.add(
+                    egui::DragValue::new(&mut region.scale)
+                        .speed(0.01)
+                        .suffix(" ×"),
+                );
+            });
+            ui.label("1 = 区域原始分辨率；0.5 = 宽高减半；2 = 宽高加倍。");
+            ui.label("双线性重采样后适应窗口；非矩形区域按对边平均长度计算。");
+            let size = region.output_size(
+                media.width,
+                media.height,
+                display.state.device.limits().max_texture_dimension_2d,
+            );
+            match &size {
+                Ok([w, h]) => {
+                    ui.label(format!("输出分辨率：{w} × {h}"));
+                }
+                Err(error) => {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+            }
+            ui.horizontal(|ui| {
+                apply = ui
+                    .add_enabled(size.is_ok(), egui::Button::new("应用并预览"))
+                    .clicked();
+                if ui.button("重置").clicked() {
+                    region = full;
+                    apply = true;
+                }
+                close = ui.button("关闭").clicked();
+            });
+        });
+        self.region_draft = if close || response.should_close() {
+            None
+        } else {
+            Some(region)
+        };
+        if apply {
+            self.gpu_display.as_mut().unwrap().region = (region != full).then_some(region);
+            if let Some(frame) = self.raw.take() {
+                self.display(frame, ctx);
+            }
+            ctx.request_repaint();
         }
     }
     fn information_ui(&mut self, ctx: &egui::Context) {
@@ -1450,10 +1556,26 @@ impl Player {
             .and_then(|d| d.id)
             .or_else(|| self.texture.as_ref().map(|t| t.id()));
         if let (Some(texture_id), Some(media)) = (texture_id, &self.media) {
-            let height = rect.height().min(rect.width() / media.aspect);
+            let aspect = self
+                .gpu_display
+                .as_ref()
+                .and_then(|d| {
+                    d.region.and_then(|r| {
+                        r.output_size(
+                            media.width,
+                            media.height,
+                            d.state.device.limits().max_texture_dimension_2d,
+                        )
+                        .ok()
+                    })
+                })
+                .map_or(media.aspect, |[w, h]| {
+                    w as f32 / h as f32 * media.aspect * media.height as f32 / media.width as f32
+                });
+            let height = rect.height().min(rect.width() / aspect);
             let image_rect = egui::Rect::from_center_size(
                 rect.center(),
-                Vec2::new(height * media.aspect, height),
+                Vec2::new(height * aspect, height),
             );
             if self.checker && media.alpha {
                 let tile = 18.0;
@@ -1641,7 +1763,7 @@ impl App {
         let modal = self
             .dock
             .iter_all_tabs()
-            .any(|(_, p)| p.browser || p.information) || !self.record_error.is_empty();
+            .any(|(_, p)| p.browser || p.information || p.region_draft.is_some()) || !self.record_error.is_empty();
         if !modal {
             for file in ctx.input(|i| i.raw.dropped_files.clone()) {
                 if let Some(path) = file.path {
@@ -1764,6 +1886,7 @@ impl App {
         for (_, player) in self.dock.iter_all_tabs_mut() {
             player.browser_ui(ctx);
             player.information_ui(ctx);
+            player.region_ui(ctx);
             if let Some(path) = player.open_request.take() {
                 requests.push(path);
             }

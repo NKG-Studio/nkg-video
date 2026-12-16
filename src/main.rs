@@ -3,6 +3,7 @@ mod gpu;
 mod media;
 mod native;
 mod records;
+mod region;
 mod ui;
 fn main() -> eframe::Result {
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
